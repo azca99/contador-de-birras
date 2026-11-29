@@ -1,0 +1,8 @@
+{
+  "firestore": {
+    "rules": "firestore.rules.deployed-backup"
+  },
+  "storage": {
+    "rules": "storage.rules.deployed-backup"
+  }
+}
