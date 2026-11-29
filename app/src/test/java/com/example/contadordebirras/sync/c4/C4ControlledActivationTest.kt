@@ -473,4 +473,311 @@ class C4ControlledActivationTest {
         assertTrue("No debe confiar en verificación antigua: debe detectar C4 remoto y bloquear dispositivo no autorizado: $result", result is ProtocolResult.Blocked)
         assertEquals(SyncEngineMode.HALTED, C4SyncStateStore.getEngineMode(context, userA))
     }
+
+    private fun createMockStorage(firebaseApp: FirebaseApp): FirebaseStorage {
+        val mockStorageRef = mockk<StorageReference>(relaxed = true) {
+            every { bucket } returns "contador-de-birras.firebasestorage.app"
+        }
+        return mockk<FirebaseStorage>(relaxed = true) {
+            every { app } returns firebaseApp
+            every { reference } returns mockStorageRef
+        }
+    }
+
+    private fun createCompletedCutoverResult(): CutoverResult.Completed {
+        return CutoverResult.Completed(
+            upgradedRemoteCount = 0,
+            localAlignedCount = 0,
+            localPromotedCount = 0,
+            localTombstonesCount = 0,
+            remoteDiscoveredCount = 0,
+            pushedPendingCount = 0,
+            totalActiveBeers = 0,
+            alreadyMigrated = false,
+            details = listOf("Cutover completado exitosamente")
+        )
+    }
+
+    @Test
+    fun testActivateAccount_genuineLegacyAccount_proceedsAndMigratesSuccessfully() = runBlocking {
+        C4SyncConfig.configureControlledActivation(context, featureEnabled = true, authorizedUid = userA)
+        assertEquals(SyncEngineMode.LEGACY, C4SyncStateStore.getEngineMode(context, userA))
+
+        val mockFirebaseApp = mockk<FirebaseApp>(relaxed = true) {
+            every { options.projectId } returns "contador-de-birras-prod"
+        }
+        val legacySnapshot = mockk<com.google.firebase.firestore.DocumentSnapshot>(relaxed = true) {
+            every { exists() } returns true
+            every { getString("syncProtocolVersion") } returns "LEGACY"
+            every { getString("accountSyncState") } returns null
+        }
+        val postMigrationSnapshot = mockk<com.google.firebase.firestore.DocumentSnapshot>(relaxed = true) {
+            every { exists() } returns true
+            every { getString("syncProtocolVersion") } returns "C4"
+            every { getString("accountSyncState") } returns "MIGRATED_TO_C4"
+        }
+
+        var getCallCount = 0
+        val mockDocRef = mockk<com.google.firebase.firestore.DocumentReference>(relaxed = true) {
+            every { get(com.google.firebase.firestore.Source.SERVER) } answers {
+                getCallCount++
+                if (getCallCount == 1) {
+                    com.google.android.gms.tasks.Tasks.forResult(legacySnapshot)
+                } else {
+                    com.google.android.gms.tasks.Tasks.forResult(postMigrationSnapshot)
+                }
+            }
+            every { set(any(), any()) } returns com.google.android.gms.tasks.Tasks.forResult(null)
+        }
+        val mockUsersCollection = mockk<com.google.firebase.firestore.CollectionReference>(relaxed = true) {
+            every { document(userA) } returns mockDocRef
+        }
+        val mockQuerySnapshot = mockk<com.google.firebase.firestore.QuerySnapshot>(relaxed = true) {
+            every { documents } returns emptyList()
+        }
+        val mockQuery = mockk<com.google.firebase.firestore.Query>(relaxed = true) {
+            every { get(com.google.firebase.firestore.Source.SERVER) } returns com.google.android.gms.tasks.Tasks.forResult(mockQuerySnapshot)
+        }
+        val mockBeersCollection = mockk<com.google.firebase.firestore.CollectionReference>(relaxed = true) {
+            every { whereEqualTo("userId", userA) } returns mockQuery
+        }
+        val mockFirestore = mockk<FirebaseFirestore>(relaxed = true) {
+            every { app } returns mockFirebaseApp
+            every { collection("users") } returns mockUsersCollection
+            every { collection("beers") } returns mockBeersCollection
+        }
+        val mockUserA = mockk<FirebaseUser>(relaxed = true) {
+            every { uid } returns userA
+        }
+        val mockAuthA = mockk<FirebaseAuth>(relaxed = true) {
+            every { currentUser } returns mockUserA
+        }
+
+        val mockCutoverManager = mockk<C4StagingCutoverManager> {
+            coEvery { executeCutover(userA) } returns createCompletedCutoverResult()
+        }
+
+        val manager = C4ControlledActivationManager(
+            context = context,
+            firestoreProvider = { mockFirestore },
+            storageProvider = { createMockStorage(mockFirebaseApp) },
+            authProvider = { mockAuthA },
+            databaseProvider = { testDatabase },
+            allowProduction = true,
+            cutoverManagerProvider = { _, _, _ -> mockCutoverManager }
+        )
+
+        val result = manager.activateAccount(userA)
+        assertTrue("La cuenta LEGACY debe migrar exitosamente a C4: $result", result is ActivationResult.Success)
+        assertEquals(SyncEngineMode.C4_ACTIVE, C4SyncStateStore.getEngineMode(context, userA))
+        assertEquals(SyncEngineMode.C4_ACTIVE, C4SyncConfig.engineMode)
+    }
+
+    @Test
+    fun testActivateAccount_missingProtocolField_treatedAsLegacyAndMigratesSuccessfully() = runBlocking {
+        C4SyncConfig.configureControlledActivation(context, featureEnabled = true, authorizedUid = userA)
+        assertEquals(SyncEngineMode.LEGACY, C4SyncStateStore.getEngineMode(context, userA))
+
+        val mockFirebaseApp = mockk<FirebaseApp>(relaxed = true) {
+            every { options.projectId } returns "contador-de-birras-prod"
+        }
+        // Usuario existe pero no tiene campo syncProtocolVersion (retorna null)
+        val missingProtocolSnapshot = mockk<com.google.firebase.firestore.DocumentSnapshot>(relaxed = true) {
+            every { exists() } returns true
+            every { getString("syncProtocolVersion") } returns null
+            every { getString("accountSyncState") } returns null
+        }
+        val postMigrationSnapshot = mockk<com.google.firebase.firestore.DocumentSnapshot>(relaxed = true) {
+            every { exists() } returns true
+            every { getString("syncProtocolVersion") } returns "C4"
+            every { getString("accountSyncState") } returns "MIGRATED_TO_C4"
+        }
+
+        var getCallCount = 0
+        val mockDocRef = mockk<com.google.firebase.firestore.DocumentReference>(relaxed = true) {
+            every { get(com.google.firebase.firestore.Source.SERVER) } answers {
+                getCallCount++
+                if (getCallCount == 1) {
+                    com.google.android.gms.tasks.Tasks.forResult(missingProtocolSnapshot)
+                } else {
+                    com.google.android.gms.tasks.Tasks.forResult(postMigrationSnapshot)
+                }
+            }
+            every { set(any(), any()) } returns com.google.android.gms.tasks.Tasks.forResult(null)
+        }
+        val mockUsersCollection = mockk<com.google.firebase.firestore.CollectionReference>(relaxed = true) {
+            every { document(userA) } returns mockDocRef
+        }
+        val mockQuerySnapshot = mockk<com.google.firebase.firestore.QuerySnapshot>(relaxed = true) {
+            every { documents } returns emptyList()
+        }
+        val mockQuery = mockk<com.google.firebase.firestore.Query>(relaxed = true) {
+            every { get(com.google.firebase.firestore.Source.SERVER) } returns com.google.android.gms.tasks.Tasks.forResult(mockQuerySnapshot)
+        }
+        val mockBeersCollection = mockk<com.google.firebase.firestore.CollectionReference>(relaxed = true) {
+            every { whereEqualTo("userId", userA) } returns mockQuery
+        }
+        val mockFirestore = mockk<FirebaseFirestore>(relaxed = true) {
+            every { app } returns mockFirebaseApp
+            every { collection("users") } returns mockUsersCollection
+            every { collection("beers") } returns mockBeersCollection
+        }
+        val mockUserA = mockk<FirebaseUser>(relaxed = true) {
+            every { uid } returns userA
+        }
+        val mockAuthA = mockk<FirebaseAuth>(relaxed = true) {
+            every { currentUser } returns mockUserA
+        }
+
+        val mockCutoverManager = mockk<C4StagingCutoverManager> {
+            coEvery { executeCutover(userA) } returns createCompletedCutoverResult()
+        }
+
+        val manager = C4ControlledActivationManager(
+            context = context,
+            firestoreProvider = { mockFirestore },
+            storageProvider = { createMockStorage(mockFirebaseApp) },
+            authProvider = { mockAuthA },
+            databaseProvider = { testDatabase },
+            allowProduction = true,
+            cutoverManagerProvider = { _, _, _ -> mockCutoverManager }
+        )
+
+        val result = manager.activateAccount(userA)
+        assertTrue("La cuenta con ausencia de campo syncProtocolVersion debe migrar exitosamente a C4: $result", result is ActivationResult.Success)
+        assertEquals(SyncEngineMode.C4_ACTIVE, C4SyncStateStore.getEngineMode(context, userA))
+        assertEquals(SyncEngineMode.C4_ACTIVE, C4SyncConfig.engineMode)
+    }
+
+    @Test
+    fun testActivateAccount_alreadyMigratedValidC4_returnsAlreadyActiveWithoutReCutover() = runBlocking {
+        C4SyncConfig.configureControlledActivation(context, featureEnabled = true, authorizedUid = userA)
+
+        val mockFirebaseApp = mockk<FirebaseApp>(relaxed = true) {
+            every { options.projectId } returns "contador-de-birras-prod"
+        }
+        val validC4Snapshot = mockk<com.google.firebase.firestore.DocumentSnapshot>(relaxed = true) {
+            every { exists() } returns true
+            every { getString("syncProtocolVersion") } returns "C4"
+            every { getString("accountSyncState") } returns "MIGRATED_TO_C4"
+        }
+        val mockDocRef = mockk<com.google.firebase.firestore.DocumentReference>(relaxed = true) {
+            every { get(com.google.firebase.firestore.Source.SERVER) } returns com.google.android.gms.tasks.Tasks.forResult(validC4Snapshot)
+        }
+        val mockUsersCollection = mockk<com.google.firebase.firestore.CollectionReference>(relaxed = true) {
+            every { document(userA) } returns mockDocRef
+        }
+        val mockFirestore = mockk<FirebaseFirestore>(relaxed = true) {
+            every { app } returns mockFirebaseApp
+            every { collection("users") } returns mockUsersCollection
+        }
+        val mockUserA = mockk<FirebaseUser>(relaxed = true) {
+            every { uid } returns userA
+        }
+        val mockAuthA = mockk<FirebaseAuth>(relaxed = true) {
+            every { currentUser } returns mockUserA
+        }
+
+        val manager = C4ControlledActivationManager(
+            context = context,
+            firestoreProvider = { mockFirestore },
+            storageProvider = { createMockStorage(mockFirebaseApp) },
+            authProvider = { mockAuthA },
+            databaseProvider = { testDatabase },
+            allowProduction = true
+        )
+
+        val result = manager.activateAccount(userA)
+        assertTrue("Cuenta con C4 válido confirmado remotamente debe retornar AlreadyActive: $result", result is ActivationResult.AlreadyActive)
+        assertEquals(SyncEngineMode.C4_ACTIVE, C4SyncConfig.engineMode)
+    }
+
+    @Test
+    fun testActivateAccount_inconsistentC4State_blocksActivation() = runBlocking {
+        C4SyncConfig.configureControlledActivation(context, featureEnabled = true, authorizedUid = userA)
+
+        val mockFirebaseApp = mockk<FirebaseApp>(relaxed = true) {
+            every { options.projectId } returns "contador-de-birras-prod"
+        }
+        // Estado remoto anómalo / inconsistente de C4
+        val inconsistentC4Snapshot = mockk<com.google.firebase.firestore.DocumentSnapshot>(relaxed = true) {
+            every { exists() } returns true
+            every { getString("syncProtocolVersion") } returns "C4"
+            every { getString("accountSyncState") } returns "HALTED"
+        }
+        val mockDocRef = mockk<com.google.firebase.firestore.DocumentReference>(relaxed = true) {
+            every { get(com.google.firebase.firestore.Source.SERVER) } returns com.google.android.gms.tasks.Tasks.forResult(inconsistentC4Snapshot)
+        }
+        val mockUsersCollection = mockk<com.google.firebase.firestore.CollectionReference>(relaxed = true) {
+            every { document(userA) } returns mockDocRef
+        }
+        val mockFirestore = mockk<FirebaseFirestore>(relaxed = true) {
+            every { app } returns mockFirebaseApp
+            every { collection("users") } returns mockUsersCollection
+        }
+        val mockUserA = mockk<FirebaseUser>(relaxed = true) {
+            every { uid } returns userA
+        }
+        val mockAuthA = mockk<FirebaseAuth>(relaxed = true) {
+            every { currentUser } returns mockUserA
+        }
+
+        val manager = C4ControlledActivationManager(
+            context = context,
+            firestoreProvider = { mockFirestore },
+            storageProvider = { createMockStorage(mockFirebaseApp) },
+            authProvider = { mockAuthA },
+            databaseProvider = { testDatabase },
+            allowProduction = true
+        )
+
+        val result = manager.activateAccount(userA)
+        assertTrue("Estado C4 inconsistente debe bloquear la activación: $result", result is ActivationResult.Blocked)
+        val blocked = result as ActivationResult.Blocked
+        assertTrue("El mensaje debe indicar bloqueo remoto C4 inconsistente", blocked.reason.contains("Bloqueo remoto C4 inconsistente"))
+    }
+
+    @Test
+    fun testActivateAccount_unknownProtocol_blocksActivation() = runBlocking {
+        C4SyncConfig.configureControlledActivation(context, featureEnabled = true, authorizedUid = userA)
+
+        val mockFirebaseApp = mockk<FirebaseApp>(relaxed = true) {
+            every { options.projectId } returns "contador-de-birras-prod"
+        }
+        val unknownProtocolSnapshot = mockk<com.google.firebase.firestore.DocumentSnapshot>(relaxed = true) {
+            every { exists() } returns true
+            every { getString("syncProtocolVersion") } returns "C5"
+            every { getString("accountSyncState") } returns "UNKNOWN"
+        }
+        val mockDocRef = mockk<com.google.firebase.firestore.DocumentReference>(relaxed = true) {
+            every { get(com.google.firebase.firestore.Source.SERVER) } returns com.google.android.gms.tasks.Tasks.forResult(unknownProtocolSnapshot)
+        }
+        val mockUsersCollection = mockk<com.google.firebase.firestore.CollectionReference>(relaxed = true) {
+            every { document(userA) } returns mockDocRef
+        }
+        val mockFirestore = mockk<FirebaseFirestore>(relaxed = true) {
+            every { app } returns mockFirebaseApp
+            every { collection("users") } returns mockUsersCollection
+        }
+        val mockUserA = mockk<FirebaseUser>(relaxed = true) {
+            every { uid } returns userA
+        }
+        val mockAuthA = mockk<FirebaseAuth>(relaxed = true) {
+            every { currentUser } returns mockUserA
+        }
+
+        val manager = C4ControlledActivationManager(
+            context = context,
+            firestoreProvider = { mockFirestore },
+            storageProvider = { createMockStorage(mockFirebaseApp) },
+            authProvider = { mockAuthA },
+            databaseProvider = { testDatabase },
+            allowProduction = true
+        )
+
+        val result = manager.activateAccount(userA)
+        assertTrue("Protocolo desconocido debe bloquear la activación: $result", result is ActivationResult.Blocked)
+        val blocked = result as ActivationResult.Blocked
+        assertTrue("El mensaje debe indicar bloqueo remoto incompatible", blocked.reason.contains("Bloqueo remoto incompatible"))
+    }
 }

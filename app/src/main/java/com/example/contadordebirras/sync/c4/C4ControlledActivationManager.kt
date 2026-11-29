@@ -117,7 +117,8 @@ class C4ControlledActivationManager(
     private val storageProvider: () -> FirebaseStorage = { FirebaseStorage.getInstance() },
     private val authProvider: () -> FirebaseAuth = { FirebaseAuth.getInstance() },
     private val databaseProvider: (Context) -> BeerDatabase = { ctx -> BeerDatabase.getDatabase(ctx) },
-    private val allowProduction: Boolean? = null
+    private val allowProduction: Boolean? = null,
+    private val cutoverManagerProvider: ((AndroidC4SyncCoordinator, RoomC4SyncPersistence, FirestoreC4SyncAdapter) -> C4StagingCutoverManager)? = null
 ) {
 
     /**
@@ -509,26 +510,53 @@ class C4ControlledActivationManager(
             )
         }
 
-        if (existingRemoteLock != null &&
-            existingRemoteLock.syncProtocolVersion.isNotBlank() &&
-            existingRemoteLock.syncProtocolVersion != "C4"
-        ) {
-            return@withContext ActivationResult.Blocked(
-                ownerUid,
-                "Bloqueo remoto incompatible detectado en Firestore: version=${existingRemoteLock.syncProtocolVersion}, state=${existingRemoteLock.accountSyncState}"
-            )
-        }
+        if (existingRemoteLock != null) {
+            val remoteVersion = existingRemoteLock.syncProtocolVersion
+            val remoteState = existingRemoteLock.accountSyncState
 
-        // Si ya está activo localmente y tiene bloqueo remoto C4 confirmado
-        if (persistedMode == SyncEngineMode.C4_ACTIVE &&
-            existingRemoteLock?.syncProtocolVersion == "C4" &&
-            existingRemoteLock.accountSyncState == "MIGRATED_TO_C4"
-        ) {
-            C4SyncConfig.setUserEngineMode(context, ownerUid, SyncEngineMode.C4_ACTIVE)
-            return@withContext ActivationResult.AlreadyActive(
-                ownerUid,
-                "La cuenta $ownerUid ya se encuentra migrada y activa en Protocolo C4 con bloqueo remoto confirmado."
-            )
+            when {
+                // Caso A: La cuenta ya está migrada a C4 remotamente
+                remoteVersion == "C4" -> {
+                    if (remoteState != "MIGRATED_TO_C4") {
+                        return@withContext ActivationResult.Blocked(
+                            ownerUid,
+                            "Bloqueo remoto C4 inconsistente detectado en Firestore: state=$remoteState"
+                        )
+                    }
+                    C4SyncConfig.setUserEngineMode(context, ownerUid, SyncEngineMode.C4_ACTIVE)
+                    return@withContext ActivationResult.AlreadyActive(
+                        ownerUid,
+                        "La cuenta $ownerUid ya se encuentra migrada y activa en Protocolo C4 con bloqueo remoto confirmado."
+                    )
+                }
+
+                // Caso B: Migración legítima desde LEGACY (documento sin campo de protocolo o explícitamente "LEGACY")
+                remoteVersion.isBlank() || remoteVersion == "LEGACY" -> {
+                    if (persistedMode == SyncEngineMode.C4_ACTIVE) {
+                        return@withContext ActivationResult.Blocked(
+                            ownerUid,
+                            "Inconsistencia crítica: la cuenta está en C4_ACTIVE localmente pero el servidor indica LEGACY o carece de bloqueo C4 confirmado."
+                        )
+                    }
+                    // Estado legítimo para iniciar Cutover desde LEGACY -> C4. Se continúa con el flujo.
+                }
+
+                // Caso C: Protocolo desconocido o incompatible (distinto de "LEGACY" y "C4")
+                else -> {
+                    return@withContext ActivationResult.Blocked(
+                        ownerUid,
+                        "Bloqueo remoto incompatible detectado en Firestore: version=$remoteVersion, state=$remoteState"
+                    )
+                }
+            }
+        } else {
+            // El documento remoto de usuario no existe aún
+            if (persistedMode == SyncEngineMode.C4_ACTIVE) {
+                return@withContext ActivationResult.Blocked(
+                    ownerUid,
+                    "Inconsistencia crítica: la cuenta está en C4_ACTIVE localmente pero no existe documento de usuario remoto en Firestore."
+                )
+            }
         }
 
         // 7. Preparar componentes reales contra la base Room persistente
@@ -545,11 +573,19 @@ class C4ControlledActivationManager(
             )
         }
         val bucket = try { storage.reference.bucket } catch (_: Exception) { "" }
-        val storageAdapter = StorageC4SyncAdapter(
-            storage = storage,
-            expectedBucket = bucket,
-            allowProduction = effectiveAllowProduction
-        )
+        val storageAdapter = try {
+            StorageC4SyncAdapter(
+                storage = storage,
+                expectedBucket = bucket,
+                allowProduction = effectiveAllowProduction
+            )
+        } catch (e: Exception) {
+            return@withContext ActivationResult.Failed(
+                ownerUid,
+                "Error al inicializar StorageC4SyncAdapter: ${e.message}",
+                e
+            )
+        }
 
         val coordinator = AndroidC4SyncCoordinator(
             firestoreAdapter = firestoreAdapter,
@@ -557,15 +593,16 @@ class C4ControlledActivationManager(
             persistence = persistence
         )
 
-        val cutoverManager = C4StagingCutoverManager(
-            coordinator = coordinator,
-            persistence = persistence,
-            firestoreAdapter = firestoreAdapter,
-            context = context,
-            photoResolver = { photoUri ->
-                resolvePhotoBytes(context, photoUri)
-            }
-        )
+        val cutoverManager = cutoverManagerProvider?.invoke(coordinator, persistence, firestoreAdapter)
+            ?: C4StagingCutoverManager(
+                coordinator = coordinator,
+                persistence = persistence,
+                firestoreAdapter = firestoreAdapter,
+                context = context,
+                photoResolver = { photoUri ->
+                    resolvePhotoBytes(context, photoUri)
+                }
+            )
 
         // 8. Ejecutar el Cutover completo bajo exclusión mutua
         val cutoverResult = try {
