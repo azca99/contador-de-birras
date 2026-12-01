@@ -30,8 +30,12 @@ fun ProfileScreen(
     val alias by viewModel.alias.collectAsState(initial = "")
     val isLocationEnabled by viewModel.isLocationEnabled.collectAsState(initial = false)
     val currentUser by viewModel.currentUser.collectAsState()
+    val c4State by viewModel.c4UiState.collectAsState()
 
     val context = LocalContext.current
+    LaunchedEffect(currentUser?.uid) {
+        viewModel.refreshC4State(context)
+    }
     val googleSignInClient = remember {
         val webClientIdRes = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
         val gsoBuilder = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
@@ -149,15 +153,27 @@ fun ProfileScreen(
         if (user != null) {
             Text("Conectado como: ${user.email}")
             Spacer(modifier = Modifier.height(4.dp))
-            val isC4Active = com.example.contadordebirras.sync.c4.C4SyncConfig.isC4Active()
+
+            val motorText = when (c4State.engineMode) {
+                com.example.contadordebirras.sync.c4.SyncEngineMode.C4_ACTIVE -> "C4_ACTIVE (Protegido)"
+                com.example.contadordebirras.sync.c4.SyncEngineMode.CUTOVER_IN_PROGRESS -> "CUTOVER_IN_PROGRESS (Migrando...)"
+                com.example.contadordebirras.sync.c4.SyncEngineMode.HALTED -> "HALTED (Detenido por seguridad)"
+                com.example.contadordebirras.sync.c4.SyncEngineMode.LEGACY -> "LEGACY"
+            }
+            val motorColor = when (c4State.engineMode) {
+                com.example.contadordebirras.sync.c4.SyncEngineMode.C4_ACTIVE -> MaterialTheme.colorScheme.primary
+                com.example.contadordebirras.sync.c4.SyncEngineMode.CUTOVER_IN_PROGRESS -> MaterialTheme.colorScheme.tertiary
+                com.example.contadordebirras.sync.c4.SyncEngineMode.HALTED -> MaterialTheme.colorScheme.error
+                com.example.contadordebirras.sync.c4.SyncEngineMode.LEGACY -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
             Text(
-                text = "Motor: ${if (isC4Active) "C4_ACTIVE (Protegido)" else "LEGACY"}",
+                text = "Motor: $motorText",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold,
-                color = if (isC4Active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                color = motorColor
             )
-            val isPilotAuthorized = com.example.contadordebirras.sync.c4.C4SyncConfig.isUserAuthorizedForC4(user.uid)
-            if (isPilotAuthorized && !isC4Active) {
+
+            if (c4State.isPilotAuthorized && c4State.engineMode == com.example.contadordebirras.sync.c4.SyncEngineMode.LEGACY) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = "Cuenta autorizada para piloto C4",
@@ -165,21 +181,108 @@ fun ProfileScreen(
                     color = MaterialTheme.colorScheme.tertiary
                 )
             }
-            Spacer(modifier = Modifier.height(8.dp))
+
+            // Indicador de progreso durante la activación / migración
+            if (c4State.isActivating || c4State.engineMode == com.example.contadordebirras.sync.c4.SyncEngineMode.CUTOVER_IN_PROGRESS) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Migrando tus cervezas. No cierres la aplicación.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (!c4State.progressMessage.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = c4State.progressMessage!!,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Confirmación visible y persistente al finalizar
+            if (!c4State.successMessage.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "✅ ${c4State.successMessage}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+            }
+
+            // Mensaje de error visible y persistente ante anomalías
+            if (!c4State.errorMessage.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "⚠️ ${c4State.errorMessage}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { viewModel.signOut() }) {
+                Button(
+                    onClick = { viewModel.signOut() },
+                    enabled = !c4State.isActivating
+                ) {
                     Text("Cerrar Sesión")
                 }
-                if (isPilotAuthorized && !isC4Active) {
+                if (c4State.isPilotAuthorized && c4State.engineMode != com.example.contadordebirras.sync.c4.SyncEngineMode.C4_ACTIVE) {
                     Button(
                         onClick = {
                             viewModel.activateC4ForAuthorizedUser(context) { success, msg ->
                                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                             }
                         },
+                        enabled = !c4State.isActivating &&
+                                c4State.engineMode != com.example.contadordebirras.sync.c4.SyncEngineMode.CUTOVER_IN_PROGRESS &&
+                                c4State.engineMode != com.example.contadordebirras.sync.c4.SyncEngineMode.HALTED,
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary)
                     ) {
-                        Text("⚡ Activar C4 (Piloto Controlado)")
+                        if (c4State.isActivating) {
+                            Text("Activando C4...")
+                        } else {
+                            Text("⚡ Activar C4 (Piloto Controlado)")
+                        }
                     }
                 }
             }

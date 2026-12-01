@@ -135,11 +135,23 @@ object C4SyncConfig {
         }
     }
 
+    private val _engineModeFlow = kotlinx.coroutines.flow.MutableStateFlow(SyncEngineMode.LEGACY)
+
+    /**
+     * Flujo reactivo del modo actual del motor de sincronización.
+     * Permite a la interfaz observar cambios en tiempo real sin polling.
+     */
+    val engineModeFlow: kotlinx.coroutines.flow.StateFlow<SyncEngineMode> = _engineModeFlow
+
     /**
      * Modo de motor de sincronización. Por defecto LEGACY.
      */
     @Volatile
     var engineMode: SyncEngineMode = SyncEngineMode.LEGACY
+        set(value) {
+            field = value
+            _engineModeFlow.value = value
+        }
 
     /**
      * Mutex global de exclusión mutua para impedir escrituras simultáneas entre

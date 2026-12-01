@@ -91,7 +91,13 @@ class C4StagingCutoverManager(
     /**
      * Ejecuta la transición controlada de la cuenta [ownerUid] hacia el protocolo C4.
      */
-    suspend fun executeCutover(ownerUid: String): CutoverResult {
+    suspend fun executeCutover(ownerUid: String): CutoverResult = executeCutover(ownerUid, null)
+
+    /**
+     * Ejecuta la transición controlada de la cuenta [ownerUid] hacia el protocolo C4,
+     * reportando el progreso real a través de [onProgress].
+     */
+    suspend fun executeCutover(ownerUid: String, onProgress: ((String) -> Unit)?): CutoverResult {
         require(ownerUid.isNotBlank() && ownerUid != "guest_local" && ownerUid != "legacy_unassigned") {
             "PROHIBIDO: Cutover requiere un UID de propietario autenticado válido ($ownerUid)"
         }
@@ -106,7 +112,7 @@ class C4StagingCutoverManager(
 
             try {
                 val result = withContext(Dispatchers.IO) {
-                    performCutoverInternal(ownerUid)
+                    performCutoverInternal(ownerUid, onProgress)
                 }
 
                 val finalResult = if (result is CutoverResult.Completed) {
@@ -271,10 +277,14 @@ class C4StagingCutoverManager(
         }
     }
 
-    private suspend fun performCutoverInternal(ownerUid: String): CutoverResult {
+    private suspend fun performCutoverInternal(
+        ownerUid: String,
+        onProgress: ((String) -> Unit)? = null
+    ): CutoverResult {
         val details = mutableListOf<String>()
 
         // 1. PREVALIDACIÓN: Consultar estado local y remoto ANTES de cualquier modificación
+        onProgress?.invoke("Comprobando integridad de cervezas locales y remotas...")
         val localBeers = beerDao.getActiveBeersSync(ownerUid) +
                 beerDao.getPendingSyncBeers(ownerUid).filter { it.syncStatus == SyncStatus.DELETED }
         val localBeersBySyncId = localBeers.associateBy { it.syncId }
@@ -320,8 +330,12 @@ class C4StagingCutoverManager(
         var blockedPushesCount = 0
 
         // 2. PASO A: Ascenso de documentos remotos legacy a revisión 1 mediante CAS autoritativo
+        val totalToUpgrade = remoteDocs.count { it.revision == 0L || it.fieldRevisions.isEmpty() }
+        var currentUpgradeIndex = 0
         for (remoteDoc in remoteDocs) {
             if (remoteDoc.revision == 0L || remoteDoc.fieldRevisions.isEmpty()) {
+                currentUpgradeIndex++
+                onProgress?.invoke("Actualizando cerveza $currentUpgradeIndex de $totalToUpgrade a C4...")
                 val migrationMutationId = "mut-cutover-upg-${remoteDoc.syncId.take(8)}-${UUID.randomUUID().toString().take(8)}"
                 val txResult = firestoreAdapter.executeLegacyUpgrade(
                     syncId = remoteDoc.syncId,
@@ -347,6 +361,7 @@ class C4StagingCutoverManager(
         }
 
         // 3. PASO B: Preparación de entidades locales Room que estaban en 0/0 (Legacy)
+        onProgress?.invoke("Alineando base de datos local Room...")
         for (localBeer in localBeers) {
             val isLegacyLocal = localBeer.remoteRevision == 0L && localBeer.baseRevision == 0L
 
@@ -405,6 +420,7 @@ class C4StagingCutoverManager(
         }
 
         // 4. PASO C: Descubrimiento y Reconciliación Remota por Colección (PULL C4)
+        onProgress?.invoke("Reconciliando colección remota...")
         val pullResults = coordinator.executePullCollection(ownerUid)
         var remoteDiscoveredCount = 0
         var pullBlockedCount = 0
@@ -440,6 +456,9 @@ class C4StagingCutoverManager(
 
         // 6. PASO D: PUSH de mutaciones locales pendientes (Creaciones y Borrados offline preparados)
         val pendingHistory = persistence.historyDao.getPendingMutations(ownerUid)
+        if (pendingHistory.isNotEmpty()) {
+            onProgress?.invoke("Sincronizando cambios locales pendientes (${pendingHistory.size})...")
+        }
         for (history in pendingHistory) {
             val localBeer = persistence.beerDao.getBeerBySyncId(history.syncId, ownerUid)
             val photoBytes = if (localBeer?.photoUri != null) {
@@ -482,6 +501,7 @@ class C4StagingCutoverManager(
         }
 
         // 7. VERIFICACIÓN ESTRICTA DE CONDICIONES DE CIERRE POST-CUTOVER
+        onProgress?.invoke("Verificando cierre y bloqueo de protocolo...")
         val remainingPendingMutations = persistence.historyDao.getPendingMutations(ownerUid)
         val remainingPendingBeers = beerDao.getPendingSyncBeers(ownerUid).filter {
             it.syncStatus == SyncStatus.PENDING || it.lastMutationId != null

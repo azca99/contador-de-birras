@@ -417,7 +417,17 @@ class C4ControlledActivationManager(
     /**
      * Ejecuta el procedimiento completo de activación controlada hacia C4.
      */
-    suspend fun activateAccount(ownerUid: String): ActivationResult = withContext(Dispatchers.IO) {
+    suspend fun activateAccount(ownerUid: String): ActivationResult = activateAccount(ownerUid, null)
+
+    /**
+     * Ejecuta el procedimiento completo de activación controlada hacia C4,
+     * reportando el progreso real a través de [onProgress].
+     */
+    suspend fun activateAccount(
+        ownerUid: String,
+        onProgress: ((String) -> Unit)?
+    ): ActivationResult = withContext(Dispatchers.IO) {
+        onProgress?.invoke("Verificando autorización y sesión...")
         // 1. Verificación de UID
         if (ownerUid.isBlank() || ownerUid == "guest_local" || ownerUid == "legacy_unassigned") {
             return@withContext ActivationResult.Unauthorized(
@@ -500,6 +510,7 @@ class C4ControlledActivationManager(
         )
 
         // 6. Verificar estado remoto del protocolo en Firestore ANTES del Cutover
+        onProgress?.invoke("Consultando bloqueo remoto en Firestore...")
         val existingRemoteLock = try {
             firestoreAdapter.readAccountProtocolLock(ownerUid)
         } catch (e: Exception) {
@@ -605,8 +616,9 @@ class C4ControlledActivationManager(
             )
 
         // 8. Ejecutar el Cutover completo bajo exclusión mutua
+        onProgress?.invoke("Iniciando migración y sincronización C4...")
         val cutoverResult = try {
-            cutoverManager.executeCutover(ownerUid)
+            cutoverManager.executeCutover(ownerUid, onProgress)
         } catch (e: Exception) {
             return@withContext ActivationResult.Failed(
                 ownerUid,
