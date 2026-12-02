@@ -108,15 +108,15 @@ class ProductionC4SyncProvider(
             )
 
             try {
-                // 5. PUSH de mutaciones pendientes locales
+                // 5. PULL primero para incorporar campos remotos no conflictivos antes del PUSH
+                val pullResults = manager.pullRemoteCollection()
+                val anyPullBlocked = pullResults.values.any { it is C4CoordinatorPullResult.Blocked }
+
+                // 6. PUSH de mutaciones pendientes locales (sobre la revisión remota actualizada)
                 val pushResults = manager.pushAllPending()
                 val anyPushFailed = pushResults.values.any {
                     it !is C4CoordinatorPushResult.Success && it !is C4CoordinatorPushResult.IdempotentRecovery
                 }
-
-                // 6. PULL de descubrimiento por colección
-                val pullResults = manager.pullRemoteCollection()
-                val anyPullBlocked = pullResults.values.any { it is C4CoordinatorPullResult.Blocked }
 
                 if (!anyPushFailed && !anyPullBlocked) {
                     C4ProviderSyncResult.Success

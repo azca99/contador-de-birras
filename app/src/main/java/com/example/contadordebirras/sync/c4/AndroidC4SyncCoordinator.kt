@@ -303,6 +303,7 @@ class AndroidC4SyncCoordinator(
                     fieldValues["photoSource"] = localBeer.photoSource
                 }
 
+                val expectedRemoteRev = (plan.nextRevision - 1L).coerceAtLeast(effectiveBaseRev)
                 val txResult = firestoreAdapter.executeApplyPatch(
                     syncId = syncId,
                     ownerUid = ownerUid,
@@ -310,7 +311,8 @@ class AndroidC4SyncCoordinator(
                     baseRevision = effectiveBaseRev,
                     fieldsToWrite = plan.fieldsToWrite,
                     fieldValues = fieldValues,
-                    updatedPhotoUrl = uploadedPhotoUrl
+                    updatedPhotoUrl = uploadedPhotoUrl,
+                    expectedRemoteRevision = expectedRemoteRev
                 )
 
                 when (txResult) {
@@ -403,11 +405,13 @@ class AndroidC4SyncCoordinator(
             }
 
             is PushPlan.WriteTombstone -> {
+                val expectedRemoteRev = (plan.nextRevision - 1L).coerceAtLeast(effectiveBaseRev)
                 val txResult = firestoreAdapter.executeWriteTombstone(
                     syncId = syncId,
                     ownerUid = ownerUid,
                     mutationId = mutationId,
-                    baseRevision = effectiveBaseRev
+                    baseRevision = effectiveBaseRev,
+                    expectedRemoteRevision = expectedRemoteRev
                 )
 
                 when (txResult) {

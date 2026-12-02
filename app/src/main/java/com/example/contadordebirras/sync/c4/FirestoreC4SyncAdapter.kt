@@ -179,7 +179,8 @@ class FirestoreC4SyncAdapter(
         baseRevision: Long,
         fieldsToWrite: Set<BeerDirtyField>,
         fieldValues: Map<String, Any?>,
-        updatedPhotoUrl: String? = null
+        updatedPhotoUrl: String? = null,
+        expectedRemoteRevision: Long = baseRevision
     ): C4TransactionResult {
         val docRef = getDocRef(syncId)
 
@@ -214,21 +215,34 @@ class FirestoreC4SyncAdapter(
                     )
                 }
 
-                // Comprobación de precondición CAS
-                if (remoteRevision != baseRevision) {
+                // Comprobación de precondición CAS a nivel de documento
+                if (remoteRevision != expectedRemoteRevision) {
                     return@runTransaction C4TransactionResult.Conflict(
                         currentRevision = remoteRevision,
-                        reason = "Revisión remota ($remoteRevision) difiere de baseRevision local ($baseRevision)"
+                        reason = "Revisión remota ($remoteRevision) difiere de expectedRemoteRevision ($expectedRemoteRevision)"
                     )
                 }
-
-                val nextRevision = baseRevision + 1L
 
                 // Actualización causal de fieldRevisions
                 @Suppress("UNCHECKED_CAST")
                 val oldFr = (snapshot.get("fieldRevisions") as? Map<String, Any>)?.mapValues {
                     (it.value as? Number)?.toLong() ?: 1L
                 } ?: C4FirestoreDocument.canonicalCreationFieldRevisions(1L)
+
+                // Comprobación CAS causal por campo: ningún campo a escribir puede tener fieldRev remota > baseRevision local
+                if (expectedRemoteRevision > baseRevision) {
+                    for (field in fieldsToWrite) {
+                        val remoteFieldRev = oldFr[field.name] ?: 0L
+                        if (remoteFieldRev > baseRevision) {
+                            return@runTransaction C4TransactionResult.Conflict(
+                                currentRevision = remoteRevision,
+                                reason = "Conflicto causal en campo ${field.name}: fieldRev remota ($remoteFieldRev) > baseRevision local ($baseRevision)"
+                            )
+                        }
+                    }
+                }
+
+                val nextRevision = remoteRevision + 1L
 
                 val newFr = oldFr.toMutableMap()
                 // Garantizar presencia de las 5 claves canónicas
@@ -276,7 +290,8 @@ class FirestoreC4SyncAdapter(
         syncId: String,
         ownerUid: String,
         mutationId: String,
-        baseRevision: Long
+        baseRevision: Long,
+        expectedRemoteRevision: Long = baseRevision
     ): C4TransactionResult {
         val docRef = getDocRef(syncId)
 
@@ -310,10 +325,10 @@ class FirestoreC4SyncAdapter(
                     return@runTransaction C4TransactionResult.IdempotentAck(remoteRevision, mutationId)
                 }
 
-                if (remoteRevision != baseRevision) {
+                if (remoteRevision != expectedRemoteRevision) {
                     return@runTransaction C4TransactionResult.Conflict(
                         currentRevision = remoteRevision,
-                        reason = "Revisión remota ($remoteRevision) difiere de baseRevision local ($baseRevision) para tombstone"
+                        reason = "Revisión remota ($remoteRevision) difiere de expectedRemoteRevision ($expectedRemoteRevision) para tombstone"
                     )
                 }
 
@@ -323,7 +338,7 @@ class FirestoreC4SyncAdapter(
                     return@runTransaction C4TransactionResult.Success(newRevision = 1L, mutationId = mutationId)
                 }
 
-                val nextRevision = baseRevision + 1L
+                val nextRevision = remoteRevision + 1L
 
                 @Suppress("UNCHECKED_CAST")
                 val oldFr = (snapshot.get("fieldRevisions") as? Map<String, Any>)?.mapValues {
