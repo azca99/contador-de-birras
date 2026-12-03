@@ -13,8 +13,8 @@ android {
         applicationId = "com.daniel.contadordebirras"
         minSdk = 24
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.1.3"
+        versionCode = 7
+        versionName = "1.1.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         val authorizedPilotUidsProp = (project.findProperty("AUTHORIZED_C4_PILOT_UIDS") as String?)
